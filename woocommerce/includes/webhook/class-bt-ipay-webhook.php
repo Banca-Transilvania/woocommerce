@@ -49,11 +49,16 @@ class Bt_Ipay_Webhook {
 	}
 
 	private function decode(): \stdClass {
+		$key = (string) Bt_Ipay_Jwt::urlsafe_b64_decode(
+			( new Bt_Ipay_Config() )->get_callback_key()
+		);
+		if ( $key === '' ) {
+			throw new \RuntimeException( 'Callback key is not configured' );
+		}
+
 		return Bt_Ipay_Jwt::decode(
 			(string) file_get_contents( 'php://input' ),
-			Bt_Ipay_Jwt::urlsafe_b64_decode(
-				( new Bt_Ipay_Config() )->get_callback_key()
-			)
+			$key
 		);
 	}
 }
