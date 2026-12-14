@@ -114,7 +114,7 @@ class Bt_Ipay_Capture_Service {
 		return $this->get_client()->capture(
 			new Bt_Ipay_Capture_Payload(
 				$payment_engine_id,
-				$amount * 100
+				(int) round( $amount * 100 )
 			)
 		);
 	}

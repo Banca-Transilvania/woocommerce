@@ -164,7 +164,7 @@ class Bt_Ipay_Order {
 			/* translators: %s: order total */
 			throw new Bt_Ipay_Order_Exception( sprintf( esc_html__( 'Invalid order amount: %s', 'bt-ipay-payments' ), esc_attr( $total ) ) );
 		}
-		return intval( floatval( $total ) * 100 );
+		return (int) round( floatval( $total ) * 100 );
 	}
 
 	public function get_currency(): string {

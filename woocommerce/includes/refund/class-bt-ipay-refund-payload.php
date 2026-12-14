@@ -32,7 +32,7 @@ class Bt_Ipay_Refund_Payload {
 	public function to_array(): array {
 		return array(
 			'orderId' => $this->payment_engine_id,
-			'amount'  => intval( $this->amount * 100 ),
+			'amount'  => (int) round( $this->amount * 100 ),
 		);
 	}
 }
