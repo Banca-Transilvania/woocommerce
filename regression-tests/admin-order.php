@@ -23,18 +23,20 @@ class Test_Bank {
 	public static array $operations = array();
 	public static ?string $loyalty = null;
 	public static int $deposited = 0;
+	public static int $loyalty_deposited = 0;
 	public static ?Fiber $callback = null;
 
 	public function getOrderStatusExtended( $request ) {
 		if ( Fiber::getCurrent() && Fiber::getCurrent() === self::$callback ) {
 			Fiber::suspend();
 		}
-		$response = new GetOrderStatusResponseModel();
+		$deposited = $request['orderId'] === self::$loyalty ? self::$loyalty_deposited : self::$deposited;
+		$response  = new GetOrderStatusResponseModel();
 		$response->setResponse(
 			(object) array(
 				'paymentAmountInfo'   => (object) array(
-					'paymentState'    => self::$deposited ? 'DEPOSITED' : 'APPROVED',
-					'depositedAmount' => self::$deposited,
+					'paymentState'    => $deposited ? 'DEPOSITED' : 'APPROVED',
+					'depositedAmount' => $deposited,
 				),
 				'merchantOrderParams' => self::$loyalty ? array( (object) array( 'name' => 'loyaltyAmount', 'value' => 400 ) ) : array(),
 				'attributes'          => self::$loyalty ? array( (object) array( 'name' => 'loyalties', 'value' => 'id:' . self::$loyalty ) ) : array(),
@@ -47,8 +49,10 @@ class Test_Bank {
 		self::$operations[] = array( 'capture', $request['orderId'], (int) $request['amount'] );
 		if ( $request['orderId'] !== self::$loyalty ) {
 			self::$deposited = (int) $request['amount'];
+			self::$callback?->start();
+		} else {
+			self::$loyalty_deposited = (int) $request['amount'];
 		}
-		self::$callback?->start();
 		return new DepositResponse();
 	}
 
@@ -80,23 +84,26 @@ function bank_callback( string $payment_id, string $operation ): void {
 	( new Bt_Ipay_Webhook_Processor( (object) array( 'payload' => $payload ) ) )->process();
 }
 
-function test_order( bool $split = false, bool $virtual = false ): array {
+function test_order( bool $split = false, bool $virtual = false, bool $taxable = false ): array {
 	$order   = wc_create_order();
 	$product = new WC_Product_Simple();
 	$product->set_name( 'Test' );
 	$product->set_virtual( $virtual );
-	$product->set_price( 10 );
-	$product->set_tax_status( 'none' );
+	$product->set_price( $taxable ? 8.33 : 10 );
+	$product->set_tax_status( $taxable ? 'taxable' : 'none' );
 	$product->save();
 	$order->add_product( $product );
-	$order->calculate_totals( false );
+	$order->set_shipping_country( 'RO' );
+	$order->set_billing_country( 'RO' );
+	$order->calculate_totals( $taxable );
 	$order->update_status( 'on-hold' );
 
-	Test_Bank::$operations = array();
-	Test_Bank::$deposited  = 0;
-	Test_Bank::$loyalty    = $split ? wp_generate_uuid4() : null;
-	$card                  = wp_generate_uuid4();
-	$storage               = new Bt_Ipay_Payment_Storage();
+	Test_Bank::$operations        = array();
+	Test_Bank::$deposited         = 0;
+	Test_Bank::$loyalty_deposited = 0;
+	Test_Bank::$loyalty           = $split ? wp_generate_uuid4() : null;
+	$card                         = wp_generate_uuid4();
+	$storage                      = new Bt_Ipay_Payment_Storage();
 	$storage->create( $order->get_id(), $card );
 	$storage->update_data( 'APPROVED', $split ? 6 : 10, Test_Bank::$loyalty, $split ? 4 : 0, $card );
 	return array( $order->get_id(), $card, Test_Bank::$loyalty );
@@ -115,6 +122,13 @@ function while_locked( int $id, callable $action ) {
 		remove_filter( 'query', $no_wait );
 		$other->close();
 	}
+}
+
+function queued_capture( array &$jobs, float $amount = 6 ): array {
+	list( $id, $card ) = test_order();
+	$response = while_locked( $id, fn() => admin_request( $id, 'capture', $amount ) );
+	check_result( 'error' === $response['type'] && 1 === count( $jobs ), 'Expected one queued capture update' );
+	return array( $id, $card, array_shift( $jobs ) );
 }
 
 global $wpdb;
@@ -151,6 +165,47 @@ try {
 		10,
 		3
 	);
+
+	list( $id, $card ) = test_order();
+	Test_Bank::$callback = new Fiber(
+		function () use ( $card ) {
+			Test_Bank::$callback  = null;
+			Test_Bank::$deposited = 800;
+			bank_callback( $card, 'DEPOSITED' );
+		}
+	);
+	admin_request( $id, 'capture', 6 );
+	check_result( 8.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Admin overwrote a callback received during capture' );
+
+	list( $id, $card, $job ) = queued_capture( $jobs );
+	( new Bt_Ipay_Payment_Storage() )->update_data( 'DEPOSITED', 10, null, 0, $card );
+	$job->execute();
+	check_result( 6.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Return page replaced the captured amount with the authorization' );
+
+	list( $id, $card, $job ) = queued_capture( $jobs );
+	Test_Bank::$deposited = 800;
+	bank_callback( $card, 'DEPOSITED' );
+	$job->execute();
+	$job->execute();
+	$updated = new WC_Order( $id );
+	check_result( 8.0 === (float) $updated->get_total() && 1 === count( $updated->get_fees() ), 'Retry used the outdated 6 RON capture' );
+
+	list( $id, $card, $loyalty ) = test_order( true );
+	while_locked( $id, fn() => admin_request( $id, 'capture', 2 ) );
+	bank_callback( $loyalty, 'DEPOSITED' );
+	bank_callback( $card, 'REVERSED' );
+	array_shift( $jobs )->execute();
+	check_result( 2.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Loyalty authorization replaced a smaller deposit' );
+
+	list( $id, $card, $job ) = queued_capture( $jobs );
+	$job->execute();
+	Test_Bank::$deposited = 800;
+	bank_callback( $card, 'DEPOSITED' );
+	$updated = new WC_Order( $id );
+	check_result( 8.0 === (float) $updated->get_total() && 1 === count( $updated->get_fees() ), 'Later callback did not replace the first adjustment' );
+	Test_Bank::$deposited = 1000;
+	bank_callback( $card, 'DEPOSITED' );
+	check_result( 10.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Full capture left an adjustment' );
 
 	foreach ( array( true, false ) as $loyalty_first ) {
 		list( $id, $card, $loyalty ) = test_order( true, true );
@@ -195,33 +250,97 @@ try {
 	}
 
 	// Pause the callback after its order read, then let it finish as the admin waits for the lock.
-	list( $id, $card )   = test_order();
-	Test_Bank::$callback = new Fiber( fn() => bank_callback( $card, 'DEPOSITED' ) );
-	$finish_callback     = function ( $sql ) {
-		if ( str_starts_with( $sql, 'SELECT GET_LOCK(' ) && Test_Bank::$callback->isSuspended() ) {
-			Test_Bank::$callback->resume();
-		}
-		return $sql;
-	};
-	add_filter( 'query', $finish_callback );
-	$response = admin_request( $id, 'capture', 10 );
-	remove_filter( 'query', $finish_callback );
-	check_result( Test_Bank::$callback->isTerminated() && 'success' === $response['type'], 'Admin did not wait for callback' );
-	check_result( array( 'processing' ) === $transitions[ $id ], 'Repeated on-hold to processing transition' );
-	Test_Bank::$callback = null;
+	foreach ( array( false, true ) as $split ) {
+		list( $id, $card )   = test_order( $split );
+		Test_Bank::$callback = new Fiber( fn() => bank_callback( $card, 'DEPOSITED' ) );
+		$finish_callback     = function ( $sql ) {
+			if ( str_starts_with( $sql, 'SELECT GET_LOCK(' ) && Test_Bank::$callback->isSuspended() ) {
+				Test_Bank::$callback->resume();
+			}
+			return $sql;
+		};
+		add_filter( 'query', $finish_callback );
+		$response = admin_request( $id, 'capture', 10 );
+		remove_filter( 'query', $finish_callback );
+		check_result( Test_Bank::$callback->isTerminated() && 'success' === $response['type'], 'Admin did not wait for callback' );
+		check_result( array( 'processing' ) === $transitions[ $id ], 'Repeated on-hold to processing transition' );
+		Test_Bank::$callback = null;
+		check_result( 10.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Concurrent card callback deducted captured loyalty' );
+	}
 
-	list( $id, $card ) = test_order();
-	while_locked( $id, fn() => admin_request( $id, 'capture', 6 ) );
+	foreach ( array( true, false ) as $card_first ) {
+		list( $id, $card, $loyalty ) = test_order( true );
+		Test_Bank::$deposited         = 300;
+		Test_Bank::$loyalty_deposited = 400;
+		bank_callback( $card_first ? $card : $loyalty, 'DEPOSITED' );
+		check_result( 10.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Deducted before both legs settled' );
+		bank_callback( $card_first ? $loyalty : $card, 'DEPOSITED' );
+		$updated = new WC_Order( $id );
+		check_result( 7.0 === (float) $updated->get_total() && 1 === count( $updated->get_fees() ), 'Wrong split total' );
+	}
+
+	list( $id, $card, $job ) = queued_capture( $jobs );
 	( new Bt_Ipay_Payment_Storage() )->update_status( $card, 'REFUNDED' );
-	array_shift( $jobs )->execute();
+	$job->execute();
 	$updated = new WC_Order( $id );
 	check_result( 'on-hold' === $updated->get_status() && 10.0 === (float) $updated->get_total(), 'Stale retry changed a refunded payment' );
 
-	list( $id, $card ) = test_order();
-	while_locked( $id, fn() => admin_request( $id, 'capture', 6 ) );
-	$wpdb->update( $wpdb->prefix . 'bt_ipay_payments', array( 'ipay_id' => wp_generate_uuid4() ), array( 'ipay_id' => $card ) );
-	array_shift( $jobs )->execute();
+	list( $id, $card, $job ) = queued_capture( $jobs );
+	$storage = new Bt_Ipay_Payment_Storage();
+	$new_id  = wp_generate_uuid4();
+	$storage->create( $id, $new_id );
+	$storage->update_data( 'APPROVED', 10, null, 0, $new_id );
+	$wpdb->update( $wpdb->prefix . 'bt_ipay_payments', array( 'created_at' => '2025-01-01 00:00:00' ), array( 'order_id' => $id ) );
+	check_result( $new_id === $storage->find_first_by_order_id( $id )['ipay_id'], 'Same-second lookup picked the older payment' );
+	check_result( $new_id === $storage->all_by_order_id( $id )[0]['ipay_id'], 'Payment history is out of order' );
+	$job->execute();
 	check_result( 'on-hold' === ( new WC_Order( $id ) )->get_status(), 'Stale retry changed a replacement payment' );
+
+	list( $id, $card, $loyalty ) = test_order( true );
+	while_locked( $id, fn() => admin_request( $id, 'cancel', 0 ) );
+	bank_callback( $card, 'APPROVED' );
+	bank_callback( $loyalty, 'APPROVED' );
+	array_shift( $jobs )->execute();
+	$payment = $storage->find_first_by_order_id( $id );
+	check_result( 'REVERSED' === $payment['status'] && 'REVERSED' === $payment['loy_status'], 'Late approval undid cancellation' );
+	check_result( 'cancelled' === ( new WC_Order( $id ) )->get_status(), 'Late approval blocked cancellation recovery' );
+
+	list( $id, $card ) = test_order();
+	while_locked( $id, fn() => admin_request( $id, 'cancel', 0 ) );
+	$storage->update_data( 'APPROVED', 10, null, 0, $card );
+	array_shift( $jobs )->execute();
+	check_result( 'cancelled' === ( new WC_Order( $id ) )->get_status(), 'Late return page approval undid cancellation' );
+
+	list( $id, $card ) = test_order();
+	Test_Bank::$callback = new Fiber( fn() => bank_callback( $card, 'APPROVED' ) );
+	Test_Bank::$callback->start();
+	check_result( Test_Bank::$callback->isSuspended(), 'Expected an in-flight approval' );
+	// The callback already holds the real lock on this connection. Simulate a separate admin connection timing out.
+	$timeout = fn( $sql ) => str_starts_with( $sql, 'SELECT GET_LOCK(' ) ? 'SELECT 0' : $sql;
+	add_filter( 'query', $timeout );
+	admin_request( $id, 'cancel', 0 );
+	remove_filter( 'query', $timeout );
+	Test_Bank::$callback->resume();
+	Test_Bank::$callback = null;
+	array_shift( $jobs )->execute();
+	check_result( 'cancelled' === ( new WC_Order( $id ) )->get_status(), 'In-flight approval undid cancellation' );
+
+	list( $id, $card, $job ) = queued_capture( $jobs );
+	$admin_id = get_current_user_id();
+	delete_transient( Bt_Ipay_Admin::get_admin_notice_key() );
+	wp_set_current_user( 0 );
+	add_filter( 'pre_as_schedule_single_action', '__return_zero' );
+	try {
+		while_locked( $id, fn() => $job->execute() );
+		throw new RuntimeException( 'Rescheduling failure should fail the action' );
+	} catch ( Bt_Ipay_Order_Lock_Exception $e ) {
+		check_result( empty( $jobs ), 'Unexpected retry after scheduling failed' );
+	} finally {
+		remove_filter( 'pre_as_schedule_single_action', '__return_zero' );
+		wp_set_current_user( $admin_id );
+	}
+	$warning = get_transient( Bt_Ipay_Admin::get_admin_notice_key() );
+	check_result( 'error' === ( $warning['type'] ?? null ) && str_contains( $warning['message'], (string) $id ), 'No rescheduling warning for the original administrator' );
 
 	list( $id ) = test_order();
 	while_locked( $id, fn() => admin_request( $id, 'cancel', 0 ) );
@@ -240,6 +359,21 @@ try {
 	$response = while_locked( $id, fn() => admin_request( $id, 'capture', 6 ) );
 	remove_filter( 'pre_as_schedule_single_action', '__return_zero' );
 	check_result( 'error' === $response['type'] && empty( $jobs ) && str_contains( $response['message'], 'manually' ), 'Missing queue failure warning' );
+
+	add_filter( 'pre_option_woocommerce_calc_taxes', fn() => 'yes' );
+	add_filter( 'pre_option_woocommerce_prices_include_tax', fn() => 'no' );
+	add_filter( 'woocommerce_find_rates', fn() => array( 99876 => array( 'rate' => '20.0000', 'label' => 'Test', 'shipping' => 'no', 'compound' => 'no' ) ) );
+	list( $id, $card, $loyalty ) = test_order( true, true, true );
+	check_result( 10.0 === (float) ( new WC_Order( $id ) )->get_total(), 'Expected 10 RON including VAT' );
+	while_locked( $id, fn() => admin_request( $id, 'capture', 4 ) );
+	$job = array_shift( $jobs );
+	$job->execute();
+	bank_callback( $loyalty, 'DEPOSITED' );
+	bank_callback( $card, 'REVERSED' );
+	$job->execute();
+	$updated = new WC_Order( $id );
+	check_result( 4.0 === (float) $updated->get_total(), 'Taxable capture total was ' . $updated->get_total() );
+	check_result( 0.67 === (float) $updated->get_total_tax() && 1 === count( $updated->get_fees() ), 'Wrong VAT or duplicate fee' );
 
 	WP_CLI::success( "$tree admin order regressions" );
 } finally {

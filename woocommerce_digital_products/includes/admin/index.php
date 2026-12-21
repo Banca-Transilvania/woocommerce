@@ -15,4 +15,5 @@ require_once BT_IPAY_PLUGIN_PATH . 'includes/admin/cancel/class-bt-ipay-cancel-r
 require_once BT_IPAY_PLUGIN_PATH . 'includes/admin/cancel/class-bt-ipay-cancel-service.php';
 
 
+require_once BT_IPAY_PLUGIN_PATH . 'includes/admin/class-bt-ipay-admin-order-update.php';
 require_once BT_IPAY_PLUGIN_PATH . 'includes/admin/class-bt-ipay-admin-meta-box.php';

@@ -19,6 +19,10 @@
  */
 class Bt_Ipay_Formatter {
 
+	public static function to_cents( float $amount ): int {
+		return (int) round( $amount * 100 );
+	}
+
 	public static function format( string $text ): string {
 		$normalize_chars = array(
 			'&icirc;' => 'i',

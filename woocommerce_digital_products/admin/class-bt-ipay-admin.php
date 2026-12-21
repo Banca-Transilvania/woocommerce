@@ -129,8 +129,8 @@ class Bt_Ipay_Admin {
 	 *
 	 * @return string
 	 */
-	public static function get_admin_notice_key(): string {
-		return get_current_user_id() . 'bt-pay-admin-notice';
+	public static function get_admin_notice_key( ?int $user_id = null ): string {
+		return ( $user_id ?? get_current_user_id() ) . 'bt-pay-admin-notice';
 	}
 
 	/**
