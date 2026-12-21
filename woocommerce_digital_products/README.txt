@@ -37,7 +37,7 @@ Pentru detalii aplicatiiecommerce@btrl.ro
 2. Payment page
 == Changelog ==
 = 1.0.12 =
-Capturarea și anularea plății din pagina comenzii nu mai schimbă starea comenzii de două ori când notificarea (callback) de la bancă ajunge în același timp (e-mailuri duplicate către client).
+Corectată o problemă care putea cauza repetarea aceleiași tranziții de stare și trimiterea de e-mailuri duplicate către client atunci când capturarea sau anularea plății din administrare coincidea cu notificarea primită de la bancă.
 = 1.0.11 =
 Compatibilitate verificată cu WooCommerce 11.4 și WordPress 7.2.
 Corectată rotunjirea sumei trimise la bancă la plată, capturare și rambursare: unele totaluri (ex. 79,99) erau trimise cu un ban mai puțin.

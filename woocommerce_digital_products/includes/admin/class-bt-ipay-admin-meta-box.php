@@ -1,5 +1,7 @@
 <?php
 
+use BTransilvania\Api\Model\IPayStatuses;
+
 /**
  *
  * @link       https://btepos.ro/module-ecommerce
@@ -17,6 +19,10 @@
  * @author     Banca Transilvania <no-reply@btepos.ro>
  */
 class Bt_Ipay_Admin_Meta_Box {
+
+	public const RETRY_HOOK = 'bt_ipay_retry_order_update';
+
+	private const MAX_RETRIES = 3;
 
 	private Bt_Ipay_Post_Request $request;
 
@@ -53,9 +59,8 @@ class Bt_Ipay_Admin_Meta_Box {
 	public function ajax_capture_payment() {
 		check_ajax_referer( 'bt_ipay_nonce' );
 		$this->check_permission();
-		$this->validate_capture_request();
-
-		$payment_data = $this->get_payment_data( (int) $this->request->get( 'order_id' ) );
+		$order_id     = $this->validate_capture_request();
+		$payment_data = $this->get_payment_data( $order_id );
 
 		if ( $payment_data === null || ! array_key_exists( 'ipay_id', $payment_data ) ) {
 			$this->error( esc_html__( 'No payment found for this order', 'bt-ipay-payments' ) );
@@ -75,7 +80,7 @@ class Bt_Ipay_Admin_Meta_Box {
 			);
 
 			if ( $result->is_partial() ) {
-				$this->add_order_message(
+				$this->get_order_service( $order_id )->update_message(
 					sprintf(
 					/* translators: %s: captured amount */
 						esc_html__( 'Partially captured amount %s', 'bt-ipay-payments' ),
@@ -94,11 +99,12 @@ class Bt_Ipay_Admin_Meta_Box {
 				esc_html__( 'Successfully captured amount %s', 'bt-ipay-payments' ),
 				wc_price( $this->request->get( 'amount' ) )
 			);
-			$this->with_order_lock(
-				function () use ( $message, $result ) {
-					$this->update_order_status( $message, $result->has_payment() || $result->has_loy() );
-					$this->deduct_not_captured( $result->get_total_captured() );
-				}
+			$this->update_order(
+				$order_id,
+				$payment_data['ipay_id'],
+				$result->get_total_captured(),
+				$message,
+				$result->has_payment() || $result->has_loy()
 			);
 			$this->notice( $message );
 
@@ -113,23 +119,14 @@ class Bt_Ipay_Admin_Meta_Box {
 		}
 	}
 
-	/**
-	 * To correctly display the total amount in woocommerce
-	 * we need to refund any differences between the total woocommerce order and the total captured amount
-	 *
-	 * @param float $total_captured
-	 *
-	 * @return void
-	 */
-	public function deduct_not_captured( float $total_captured ) {
-		$order_service    = $this->get_order_service();
-		$missing_captured = ( $order_service->get_total() / 100 ) - $total_captured;
-		if ( $missing_captured < 0.01 ) {
-			return;
+	public function deduct_not_captured( float $total_captured, ?Bt_Ipay_Order $order_service = null ) {
+		$order_service ??= $this->get_order_service( $this->validate_request_order_number() );
+		$missing_cents   = $order_service->get_total() - (int) round( $total_captured * 100 );
+		if ( $missing_cents > 0 ) {
+			$order_service->deduct_not_captured( $missing_cents / 100 );
 		}
-
-		$order_service->deduct_not_captured( $missing_captured );
 	}
+
 	/**
 	 * Ajax request that cancels the payment
 	 *
@@ -138,9 +135,8 @@ class Bt_Ipay_Admin_Meta_Box {
 	public function ajax_cancel_payment() {
 		check_ajax_referer( 'bt_ipay_nonce' );
 		$this->check_permission();
-		$this->validate_request_order_number();
-
-		$payment_data = $this->get_payment_data( (int) $this->request->get( 'order_id' ) );
+		$order_id     = $this->validate_request_order_number();
+		$payment_data = $this->get_payment_data( $order_id );
 
 		if ( $payment_data === null || ! array_key_exists( 'ipay_id', $payment_data ) ) {
 			$this->error( esc_html__( 'No payment found for this order', 'bt-ipay-payments' ) );
@@ -159,7 +155,7 @@ class Bt_Ipay_Admin_Meta_Box {
 			);
 
 			if ( $result->is_partial() ) {
-				$this->add_order_message(
+				$this->get_order_service( $order_id )->update_message(
 					sprintf(
 						/* translators: %s: error message */
 						esc_html__( 'Successfully cancel authorization %s', 'bt-ipay-payments' ),
@@ -175,7 +171,7 @@ class Bt_Ipay_Admin_Meta_Box {
 
 			$message = esc_html__( 'Successfully cancel authorization/s', 'bt-ipay-payments' );
 
-			$this->with_order_lock( fn() => $this->update_order_status( $message, $result->has_payment(), 'cancelled' ) );
+			$this->update_order( $order_id, $payment_data['ipay_id'], null, $message, $result->has_payment() );
 			$this->notice( $message );
 		} catch ( Bt_Ipay_Cancel_Exception $th ) {
 			$this->error(
@@ -195,19 +191,22 @@ class Bt_Ipay_Admin_Meta_Box {
 		}
 	}
 
-	private function validate_capture_request() {
-		$this->validate_request_order_number();
+	private function validate_capture_request(): int {
+		$order_id = $this->validate_request_order_number();
 
 		$amount = $this->request->get( 'amount' );
 		if ( ! is_scalar( $amount ) && (float) $amount <= 0 ) {
 			$this->error( esc_html__( 'Invalid form: A valid capture amount is required', 'bt-ipay-payments' ) );
 		}
+		return $order_id;
 	}
 
-	private function validate_request_order_number() {
-		if ( ! is_scalar( $this->request->get( 'order_id' ) ) ) {
+	private function validate_request_order_number(): int {
+		$order_id = $this->request->get( 'order_id' );
+		if ( ! is_scalar( $order_id ) ) {
 			$this->error( esc_html__( 'Invalid form: Order ID is required', 'bt-ipay-payments' ) );
 		}
+		return (int) $order_id;
 	}
 
 	/**
@@ -233,30 +232,76 @@ class Bt_Ipay_Admin_Meta_Box {
 		wp_send_json( $response );
 	}
 
-	/**
-	 * Run $callback under the order lock, so a BT callback cannot change the same order at the same time.
-	 */
-	private function with_order_lock( callable $callback ) {
+	private function update_order( int $order_id, string $payment_id, ?float $total_captured, string $message, bool $has_payment ): void {
 		try {
-			Bt_Ipay_Order_Lock::with( (int) $this->request->get( 'order_id' ), $callback );
+			Bt_Ipay_Order_Lock::with(
+				$order_id,
+				fn() => $this->apply_order_update( $this->get_order_service( $order_id ), $total_captured, $message, $has_payment )
+			);
 		} catch ( \RuntimeException $e ) {
-			$this->logger->error( (string) $e );
-			$this->error( esc_html__( 'The payment was updated in BT iPay, but the order could not be updated. Reload the order to see its current status.', 'bt-ipay-payments' ) );
+			$captured_cents = null === $total_captured ? null : (int) round( $total_captured * 100 );
+			if ( $e instanceof Bt_Ipay_Order_Lock_Exception && $has_payment &&
+				$this->schedule_retry( $order_id, $payment_id, $captured_cents, 1 ) ) {
+				$this->error( esc_html__( 'BT iPay updated the payment. WooCommerce will retry the order update automatically.', 'bt-ipay-payments' ) );
+			}
+			$this->logger->error( "Could not update order $order_id. No retry scheduled. " . $e->getMessage() );
+			$this->error( esc_html__( 'BT iPay updated the payment. Check the order status and total manually.', 'bt-ipay-payments' ) );
 		}
 	}
 
-	private function update_order_status( string $message, bool $has_payment, string $status = 'processing' ) {
-		$order_service = $this->get_order_service();
-		if ( $order_service->get_status() === 'on-hold' && $has_payment ) {
-			$order_service->update_status( $status, $message );
+	/** A null captured amount denotes a cancellation. A callback may already have changed the status. */
+	private function apply_order_update( Bt_Ipay_Order $order, ?float $total_captured, string $message = '', bool $has_payment = true ): void {
+		if ( $has_payment && 'on-hold' === $order->get_status() ) {
+			$order->update_status( null === $total_captured ? 'cancelled' : 'processing', $message );
+		} elseif ( '' !== $message ) {
+			$order->update_message( $message );
+		}
+
+		if ( null !== $total_captured ) {
+			$this->deduct_not_captured( $total_captured, $order );
+		}
+	}
+
+	private function schedule_retry( int $order_id, string $payment_id, ?int $captured_cents, int $attempt ): bool {
+		return (bool) as_schedule_single_action(
+			time() + MINUTE_IN_SECONDS * $attempt,
+			self::RETRY_HOOK,
+			array( $order_id, $payment_id, $captured_cents, $attempt ),
+			'bt-ipay'
+		);
+	}
+
+	public function retry_order_update( int $order_id, string $payment_id, ?int $captured_cents, int $attempt ): void {
+		try {
+			Bt_Ipay_Order_Lock::with(
+				$order_id,
+				fn() => $this->reconcile_payment( $order_id, $payment_id, $captured_cents )
+			);
+		} catch ( Bt_Ipay_Order_Lock_Exception $e ) {
+			if ( $attempt >= self::MAX_RETRIES || ! $this->schedule_retry( $order_id, $payment_id, $captured_cents, $attempt + 1 ) ) {
+				$this->logger->error( "Could not update order $order_id after $attempt retries." );
+				throw $e;
+			}
+		}
+	}
+
+	/** A delayed update must still belong to the latest payment and must not undo a refund. */
+	private function reconcile_payment( int $order_id, string $payment_id, ?int $captured_cents ): void {
+		$payment = $this->get_payment_data( $order_id );
+		if ( ( $payment['ipay_id'] ?? null ) !== $payment_id ) {
 			return;
 		}
-		$order_service->update_message( $message );
-	}
 
+		$status   = IPayStatuses::getCombinedStatus( $payment['status'], $payment['loy_status'] ?? null );
+		$expected = null === $captured_cents ? IPayStatuses::STATUS_REVERSED : IPayStatuses::STATUS_DEPOSITED;
+		if ( $status !== $expected ) {
+			return;
+		}
 
-	private function add_order_message( string $message ) {
-		$this->get_order_service()->update_message( $message );
+		$order = $this->get_order_service( $order_id );
+		if ( in_array( $order->get_status(), array( 'on-hold', 'processing', 'completed' ), true ) ) {
+			$this->apply_order_update( $order, null === $captured_cents ? null : $captured_cents / 100 );
+		}
 	}
 
 	/**
@@ -273,9 +318,9 @@ class Bt_Ipay_Admin_Meta_Box {
 	 *
 	 * @return Bt_Ipay_Order
 	 */
-	private function get_order_service(): Bt_Ipay_Order {
+	private function get_order_service( int $order_id ): Bt_Ipay_Order {
 		$order_service = new Bt_Ipay_Order(
-			new WC_Order( (int) $this->request->get( 'order_id' ) )
+			new WC_Order( $order_id )
 		);
 		$order_service->reload();
 		return $order_service;
