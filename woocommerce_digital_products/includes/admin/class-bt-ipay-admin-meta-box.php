@@ -94,8 +94,12 @@ class Bt_Ipay_Admin_Meta_Box {
 				esc_html__( 'Successfully captured amount %s', 'bt-ipay-payments' ),
 				wc_price( $this->request->get( 'amount' ) )
 			);
-			$this->update_order_status( $message, $result->has_payment() || $result->has_loy() );
-			$this->deduct_not_captured( $result->get_total_captured() );
+			$this->with_order_lock(
+				function () use ( $message, $result ) {
+					$this->update_order_status( $message, $result->has_payment() || $result->has_loy() );
+					$this->deduct_not_captured( $result->get_total_captured() );
+				}
+			);
 			$this->notice( $message );
 
 		} catch ( Bt_Ipay_Capture_Exception $th ) {
@@ -171,7 +175,7 @@ class Bt_Ipay_Admin_Meta_Box {
 
 			$message = esc_html__( 'Successfully cancel authorization/s', 'bt-ipay-payments' );
 
-			$this->update_order_status( $message, $result->has_payment(), 'cancelled' );
+			$this->with_order_lock( fn() => $this->update_order_status( $message, $result->has_payment(), 'cancelled' ) );
 			$this->notice( $message );
 		} catch ( Bt_Ipay_Cancel_Exception $th ) {
 			$this->error(
@@ -229,6 +233,18 @@ class Bt_Ipay_Admin_Meta_Box {
 		wp_send_json( $response );
 	}
 
+	/**
+	 * Run $callback under the order lock, so a BT callback cannot change the same order at the same time.
+	 */
+	private function with_order_lock( callable $callback ) {
+		try {
+			Bt_Ipay_Order_Lock::with( (int) $this->request->get( 'order_id' ), $callback );
+		} catch ( \RuntimeException $e ) {
+			$this->logger->error( (string) $e );
+			$this->error( esc_html__( 'The payment was updated in BT iPay, but the order could not be updated. Reload the order to see its current status.', 'bt-ipay-payments' ) );
+		}
+	}
+
 	private function update_order_status( string $message, bool $has_payment, string $status = 'processing' ) {
 		$order_service = $this->get_order_service();
 		if ( $order_service->get_status() === 'on-hold' && $has_payment ) {
@@ -253,14 +269,16 @@ class Bt_Ipay_Admin_Meta_Box {
 	}
 
 	/**
-	 * Get order service
+	 * Get order service, read fresh from the database
 	 *
 	 * @return Bt_Ipay_Order
 	 */
 	private function get_order_service(): Bt_Ipay_Order {
-		return new Bt_Ipay_Order(
+		$order_service = new Bt_Ipay_Order(
 			new WC_Order( (int) $this->request->get( 'order_id' ) )
 		);
+		$order_service->reload();
+		return $order_service;
 	}
 
 	/**

@@ -5,7 +5,7 @@ Tags: payment, banca transilvania
 Requires at least: 5.9
 Requires PHP: 8.1
 Tested up to: 7.2
-Stable tag: 1.0.11
+Stable tag: 1.0.12
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -36,6 +36,8 @@ Pentru detalii aplicatiiecommerce@btrl.ro
 1. Settings page
 2. Payment page
 == Changelog ==
+= 1.0.12 =
+Capturarea și anularea plății din pagina comenzii nu mai schimbă starea comenzii de două ori când notificarea (callback) de la bancă ajunge în același timp (e-mailuri duplicate către client).
 = 1.0.11 =
 Compatibilitate verificată cu WooCommerce 11.4 și WordPress 7.2.
 Corectată rotunjirea sumei trimise la bancă la plată, capturare și rambursare: unele totaluri (ex. 79,99) erau trimise cu un ban mai puțin.
