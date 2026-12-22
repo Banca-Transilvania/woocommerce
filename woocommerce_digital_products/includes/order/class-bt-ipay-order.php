@@ -44,10 +44,10 @@ class Bt_Ipay_Order {
 	 * @param string $status
 	 * @param string $message
 	 *
-	 * @return void
+	 * @return bool
 	 */
-	public function update_status( string $status, string $message = '' ) {
-		$this->order->update_status( $status, $message );
+	public function update_status( string $status, string $message = '' ): bool {
+		return $this->order->update_status( $status, $message );
 	}
 
 
@@ -62,6 +62,10 @@ class Bt_Ipay_Order {
 		return false;
 	}
 
+
+	public function paid_status(): string {
+		return $this->needs_processing() ? 'processing' : 'completed';
+	}
 
 	public function get_status(): string {
 		return $this->order->get_status( 'edit' );

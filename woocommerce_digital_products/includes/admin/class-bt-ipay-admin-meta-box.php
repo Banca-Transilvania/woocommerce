@@ -98,6 +98,8 @@ class Bt_Ipay_Admin_Meta_Box {
 			$this->update_order( $order_id, $payment_data['ipay_id'], IPayStatuses::STATUS_DEPOSITED, $message );
 			$this->notice( $message );
 
+		} catch ( Bt_Ipay_Storage_Exception $e ) {
+			$this->report_update_failure( $order_id, $e );
 		} catch ( Bt_Ipay_Capture_Exception $th ) {
 			$this->error(
 				sprintf(
@@ -160,6 +162,8 @@ class Bt_Ipay_Admin_Meta_Box {
 
 			$this->update_order( $order_id, $payment_data['ipay_id'], IPayStatuses::STATUS_REVERSED, $message );
 			$this->notice( $message );
+		} catch ( Bt_Ipay_Storage_Exception $e ) {
+			$this->report_update_failure( $order_id, $e );
 		} catch ( Bt_Ipay_Cancel_Exception $th ) {
 			$this->error(
 				sprintf(
@@ -182,7 +186,7 @@ class Bt_Ipay_Admin_Meta_Box {
 		$order_id = $this->validate_request_order_number();
 
 		$amount = $this->request->get( 'amount' );
-		if ( ! is_scalar( $amount ) && (float) $amount <= 0 ) {
+		if ( ! is_scalar( $amount ) || ! preg_match( '/^(?:\d+|\d*\.\d{1,2})$/D', (string) $amount ) || (float) $amount <= 0 ) {
 			$this->error( esc_html__( 'Invalid form: A valid capture amount is required', 'bt-ipay-payments' ) );
 		}
 		return $order_id;
@@ -219,16 +223,24 @@ class Bt_Ipay_Admin_Meta_Box {
 		wp_send_json( $response );
 	}
 
+	private function report_update_failure( int $order_id, \Exception $e ): void {
+		$this->logger->error( "Could not update order $order_id. No retry scheduled. " . $e->getMessage() );
+		$message = Bt_Ipay_Admin_Order_Update::manual_check_message( $order_id );
+		if ( ! Bt_Ipay_Admin::queue_order_warning( get_current_user_id(), $order_id ) ) {
+			$this->error( $message );
+		}
+		wp_send_json( array( 'type' => 'error', 'message' => $message ) );
+	}
+
 	private function update_order( int $order_id, string $payment_id, string $expected, string $message ): void {
 		$update = new Bt_Ipay_Admin_Order_Update( $order_id, $payment_id, $expected, get_current_user_id() );
 		try {
 			$update->apply( $message );
 		} catch ( \Exception $e ) {
-			if ( $e instanceof Bt_Ipay_Order_Lock_Exception && $update->schedule_retry( 1 ) ) {
+			if ( $update->retry_after( $e ) ) {
 				$this->error( esc_html__( 'BT iPay updated the payment. WooCommerce will retry the order update automatically.', 'bt-ipay-payments' ) );
 			}
-			$this->logger->error( "Could not update order $order_id. No retry scheduled. " . $e->getMessage() );
-			$this->error( $update->manual_check_message() );
+			$this->report_update_failure( $order_id, $e );
 		}
 	}
 
@@ -237,18 +249,12 @@ class Bt_Ipay_Admin_Meta_Box {
 		try {
 			$update->apply();
 		} catch ( \Exception $e ) {
-			if ( $e instanceof Bt_Ipay_Order_Lock_Exception && $update->schedule_retry( $attempt + 1 ) ) {
+			if ( $update->retry_after( $e, $attempt ) ) {
 				return;
 			}
 
 			$this->logger->error( "Could not update order $order_id after $attempt retries. " . $e->getMessage() );
-			set_transient(
-				Bt_Ipay_Admin::get_admin_notice_key( $admin_id ),
-				array(
-					'type'    => 'error',
-					'message' => $update->manual_check_message(),
-				)
-			);
+			Bt_Ipay_Admin::queue_order_warning( $admin_id, $order_id );
 			throw $e;
 		}
 	}
@@ -316,11 +322,12 @@ class Bt_Ipay_Admin_Meta_Box {
 		}
 
 		if ( $result->is_payment_cancelled() ) {
-			$this->storage->update_status( $payment_engine_id, Bt_Ipay_Payment_Storage::STATUS_REVERSED );
+			$this->storage->record_if_unsettled( $payment_engine_id, false, Bt_Ipay_Payment_Storage::STATUS_REVERSED );
 		}
 
-		if ( $result->has_loy() ) {
-			$this->storage->record_if_unsettled( $payment_engine_id, true, $status, $result->get_loy_amount() );
+		$loy_amount = $result->get_deposited_loy_amount();
+		if ( $loy_amount > 0 ) {
+			$this->storage->record_if_unsettled( $payment_engine_id, true, $status, $loy_amount, $result->get_loy_id() );
 		}
 	}
 
@@ -339,11 +346,11 @@ class Bt_Ipay_Admin_Meta_Box {
 		string $payment_engine_id
 	) {
 		if ( $result->has_payment() ) {
-			$this->storage->update_status( $payment_engine_id, $status );
+			$this->storage->record_if_unsettled( $payment_engine_id, false, $status );
 		}
 
 		if ( $result->has_loy() ) {
-			$this->storage->update_loy_status( $payment_engine_id, $status );
+			$this->storage->record_if_unsettled( $payment_engine_id, true, $status );
 		}
 	}
 

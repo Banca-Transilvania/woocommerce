@@ -40,7 +40,9 @@ class Bt_Ipay_Card_Storage {
 
 		$data = $this->encrypt( $data );
 
-		$this->delete_with_same_pan( $data );
+		if ( false === $this->delete_with_same_pan( $data ) ) {
+			throw new Bt_Ipay_Storage_Exception( 'Could not remove the previous saved card.' );
+		}
 
 		//phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 		$result = $wpdb->replace(
@@ -55,7 +57,7 @@ class Bt_Ipay_Card_Storage {
 		);
 
 		if ( $result === false ) {
-			throw new Bt_Ipay_Storage_Exception( esc_html( 'Could not save card: ' . $wpdb->last_error ) );
+			throw new Bt_Ipay_Storage_Exception( 'Could not save card.' );
 		}
 	}
 
