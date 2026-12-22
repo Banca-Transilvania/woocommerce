@@ -142,11 +142,18 @@ class Bt_Ipay_Finish_Processor {
 		return $messages[ $this->response->get_code() ] ?? $message;
 	}
 
+	/**
+	 * Save the card used; a failure is only logged, because the payment is already accepted.
+	 */
 	private function save_card_data() {
 		$card_data = $this->response->get_card_info();
 		if ( $card_data === null ) {
 			return;
 		}
-		return $this->card_storage->create( $card_data );
+		try {
+			$this->card_storage->create( $card_data );
+		} catch ( \Throwable $th ) {
+			( new Bt_Ipay_Logger() )->error( (string) $th );
+		}
 	}
 }

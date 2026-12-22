@@ -40,6 +40,7 @@ Pentru detalii aplicatiiecommerce@btrl.ro
 Corectată o problemă care putea cauza repetarea aceleiași tranziții de stare și trimiterea de e-mailuri duplicate către client atunci când capturarea sau anularea plății din administrare coincidea cu notificarea primită de la bancă.
 Corectat calculul totalului la capturarea parțială pentru comenzile cu TVA și pentru plățile cu card și puncte de loialitate.
 Dacă o comandă este blocată, modulul reîncearcă actualizarea ei fără a repeta operațiunea bancară. Dacă actualizarea eșuează, administratorul primește o avertizare.
+Corectată salvarea cardurilor: cardul nu era salvat în magazin când răspunsul băncii conținea câmpuri suplimentare.
 = 1.0.11 =
 Compatibilitate verificată cu WooCommerce 11.4 și WordPress 7.2.
 Corectată rotunjirea sumei trimise la bancă la plată, capturare și rambursare: unele totaluri (ex. 79,99) erau trimise cu un ban mai puțin.

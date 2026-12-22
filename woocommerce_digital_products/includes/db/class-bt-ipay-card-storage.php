@@ -24,16 +24,15 @@ class Bt_Ipay_Card_Storage {
 
 	protected $fields = array( 'expiration', 'cardholderName', 'pan', 'ipay_id', 'customer_id' );
 	/**
-	 * Create new database payment record
+	 * Save a card. Only the known fields are stored; the bank can send others.
 	 *
 	 * @return void
+	 * @throws Bt_Ipay_Storage_Exception if the card cannot be saved
 	 */
 	public function create( array $data ) {
 		global $wpdb;
 
-		if ( array_key_exists( 'approvalCode', $data ) ) {
-			unset( $data['approvalCode'] ); // remove not need approval code
-		}
+		$data = array_intersect_key( $data, array_flip( $this->fields ) );
 
 		if ( count( array_diff( $this->fields, array_keys( $data ) ) ) > 0 ) {
 			throw new Bt_Ipay_Storage_Exception( 'Invalid data for card storage' );
@@ -44,7 +43,7 @@ class Bt_Ipay_Card_Storage {
 		$this->delete_with_same_pan( $data );
 
 		//phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->replace(
+		$result = $wpdb->replace(
 			self::table_name(),
 			array_merge(
 				$data,
@@ -54,6 +53,10 @@ class Bt_Ipay_Card_Storage {
 				)
 			)
 		);
+
+		if ( $result === false ) {
+			throw new Bt_Ipay_Storage_Exception( esc_html( 'Could not save card: ' . $wpdb->last_error ) );
+		}
 	}
 
 	private function encrypt( array $data ) {
