@@ -67,7 +67,7 @@ class Bt_Ipay_Finish_Processor {
 			$this->save_card_data();
 			if ( $awaits_payment ) {
 				$this->order_service->update_status_if_allowed(
-					$this->response->is_authorized() ? 'on-hold' : 'processing',
+					$this->response->is_authorized() ? 'on-hold' : $this->order_service->paid_status(),
 					/* translators: %s: payment id */
 					sprintf( esc_html__( 'Created payment transaction %s', 'bt-ipay-payments' ), $this->payment_engine_id )
 				);
@@ -116,9 +116,14 @@ class Bt_Ipay_Finish_Processor {
 
 
 	private function store_data() {
+		$status = $this->response->get_status();
+		$amount = Bt_Ipay_Payment_Storage::STATUS_DEPOSITED === $status
+			? $this->response->get_total_available()
+			: $this->response->get_amount();
+
 		return $this->payment_storage->update_data(
-			$this->response->get_status(),
-			$this->response->get_amount(),
+			$status,
+			$amount,
 			$this->response->get_loy_id(),
 			$this->response->get_loy_amount(),
 			$this->payment_engine_id
@@ -142,11 +147,18 @@ class Bt_Ipay_Finish_Processor {
 		return $messages[ $this->response->get_code() ] ?? $message;
 	}
 
+	/**
+	 * Save the card used; a failure is only logged, because the payment is already accepted.
+	 */
 	private function save_card_data() {
 		$card_data = $this->response->get_card_info();
 		if ( $card_data === null ) {
 			return;
 		}
-		return $this->card_storage->create( $card_data );
+		try {
+			$this->card_storage->create( $card_data );
+		} catch ( \Throwable $th ) {
+			( new Bt_Ipay_Logger() )->error( (string) $th );
+		}
 	}
 }

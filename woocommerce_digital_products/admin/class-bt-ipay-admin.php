@@ -133,6 +133,14 @@ class Bt_Ipay_Admin {
 		return get_current_user_id() . 'bt-pay-admin-notice';
 	}
 
+	private static function failed_order_key(): string {
+		return '_bt_ipay_failed_order_' . get_current_blog_id();
+	}
+
+	public static function queue_order_warning( int $user_id, int $order_id ): bool {
+		return (bool) add_user_meta( $user_id, self::failed_order_key(), $order_id );
+	}
+
 	/**
 	 * Display admin notices
 	 *
@@ -144,6 +152,13 @@ class Bt_Ipay_Admin {
 			'span' => array( 'class' ),
 			'bdi'  => array(),
 		);
+
+		$user_id = get_current_user_id();
+		$key     = self::failed_order_key();
+		foreach ( array_unique( get_user_meta( $user_id, $key ) ?: array() ) as $order_id ) {
+			echo '<div class="notice notice-error"><p>' . esc_html( Bt_Ipay_Admin_Order_Update::manual_check_message( (int) $order_id ) ) . '</p></div>';
+			delete_user_meta( $user_id, $key, $order_id );
+		}
 
 		$message = get_transient( self::get_admin_notice_key() );
 

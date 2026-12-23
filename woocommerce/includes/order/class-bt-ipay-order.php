@@ -44,12 +44,16 @@ class Bt_Ipay_Order {
 	 * @param string $status
 	 * @param string $message
 	 *
-	 * @return void
+	 * @return bool
 	 */
-	public function update_status( string $status, string $message = '' ) {
-		$this->order->update_status( $status, $message );
+	public function update_status( string $status, string $message = '' ): bool {
+		return $this->order->update_status( $status, $message );
 	}
 
+
+	public function paid_status(): string {
+		return 'processing';
+	}
 
 	public function get_status(): string {
 		return $this->order->get_status( 'edit' );
@@ -152,7 +156,7 @@ class Bt_Ipay_Order {
 			/* translators: %s: order total */
 			throw new Bt_Ipay_Order_Exception( sprintf( esc_html__( 'Invalid order amount: %s', 'bt-ipay-payments' ), esc_attr( $total ) ) );
 		}
-		return (int) round( floatval( $total ) * 100 );
+		return Bt_Ipay_Formatter::to_cents( (float) $total );
 	}
 
 	public function get_currency(): string {
@@ -180,16 +184,53 @@ class Bt_Ipay_Order {
 	}
 
 
-	public function deduct_not_captured( float $amount ) {
-		$formatted_amount = wc_price( -$amount, array( 'currency' => $this->order->get_currency() ) );
-		$fee              = new WC_Order_Item_Fee();
-		$fee->set_amount( -$amount );
-		$fee->set_total( -$amount );
+	public function reconcile_capture( int $captured_cents ): void {
+		if ( $captured_cents <= 0 || $captured_cents === $this->get_total() ) {
+			return;
+		}
+
+		// A later callback may correct the amount after the first adjustment.
+		foreach ( $this->order->get_fees() as $fee ) {
+			if ( $fee->get_meta( '_bt_ipay_uncaptured' ) ) {
+				$this->order->remove_item( $fee->get_id() );
+				$this->order->update_taxes();
+				$this->order->calculate_totals( false );
+			}
+		}
+
+		$gross   = $this->get_total();
+		$missing = $gross - $captured_cents;
+		if ( $missing <= 0 ) {
+			return;
+		}
+
+		// Allocate the gross reduction across the order's original tax rates, rounding the running total once per rate.
+		$taxes     = array();
+		$tax_total = 0;
+		$allocated = 0;
+		foreach ( $this->order->get_taxes() as $tax ) {
+			$tax_total += Bt_Ipay_Formatter::to_cents( (float) $tax->get_tax_total() + (float) $tax->get_shipping_tax_total() );
+			$share      = (int) round( $tax_total * $missing / $gross );
+			$taxes[ $tax->get_rate_id() ] = ( $allocated - $share ) / 100;
+			$allocated = $share;
+		}
+
+		$net = ( $allocated - $missing ) / 100;
+		$fee = new WC_Order_Item_Fee();
+		$fee->set_amount( $net );
+		$fee->set_total( $net );
+		$fee->set_taxes( array( 'total' => $taxes ) );
+		$fee->add_meta_data( '_bt_ipay_uncaptured', 1 );
+		$formatted_amount = wc_price( -$missing / 100, array( 'currency' => $this->order->get_currency() ) );
 		/* translators: %s fee amount */
 		$fee->set_name( sprintf( __( '%s (not captured)', 'bt-ipay-payments' ), wc_clean( $formatted_amount ) ) );
 
 		$this->order->add_item( $fee );
-		$this->order->calculate_totals();
-		$this->order->save();
+		$this->order->update_taxes();
+		$this->order->calculate_totals( false );
+	}
+
+	public function deduct_not_captured( float $amount ) {
+		$this->reconcile_capture( $this->get_total() - Bt_Ipay_Formatter::to_cents( $amount ) );
 	}
 }

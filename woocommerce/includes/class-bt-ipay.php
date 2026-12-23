@@ -196,6 +196,7 @@ class Bt_Ipay {
 		$this->loader->add_action( 'add_meta_boxes', $capture_form, 'add_order_meta_box' );
 		$this->loader->add_action( 'wp_ajax_bt_ipay_capture', $capture_form, 'ajax_capture_payment' );
 		$this->loader->add_action( 'wp_ajax_bt_ipay_cancel', $capture_form, 'ajax_cancel_payment' );
+		$this->loader->add_action( Bt_Ipay_Admin_Order_Update::RETRY_HOOK, $capture_form, 'retry_order_update', 10, 5 );
 		$this->loader->add_action( 'woocommerce_rest_api_get_rest_namespaces', $this, 'register_wc_webhook' );
 
 		$this->loader->add_action( 'woocommerce_api_bt_ipay_return', $return_page, 'process' );

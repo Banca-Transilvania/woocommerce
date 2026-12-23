@@ -74,11 +74,18 @@ class Bt_Ipay_Capture_Service {
 		float $amount,
 		float $loy_amount
 	): float {
-		$loy = $this->get_payment_details( $payment->get_loy_id() );
-		$this->result->add_previously_captured( $loy->get_total_available() );
+		$loy_id = $payment->get_loy_id();
+		if ( ! $loy_id ) {
+			throw new Bt_Ipay_Capture_Exception( 'Missing loyalty payment ID' );
+		}
+		$loy = $this->get_payment_details( $loy_id );
+		$this->result->set_loy_details(
+			$loy_id,
+			Bt_Ipay_Payment_Storage::STATUS_DEPOSITED === $loy->get_status() ? $loy->get_total_available() : 0.0
+		);
 		if ( $loy->is_authorized() ) {
 			$total_loy = $this->determine_amount( $amount, $loy_amount );
-			$response  = $this->capture_part( $payment->get_loy_id(), $total_loy );
+			$response  = $this->capture_part( $loy_id, $total_loy );
 
 			if ( ! $response->is_successful() ) {
 				$this->result->set_error_message( esc_html( $response->get_error_message() ?? '' ) );
@@ -114,7 +121,7 @@ class Bt_Ipay_Capture_Service {
 		return $this->get_client()->capture(
 			new Bt_Ipay_Capture_Payload(
 				$payment_engine_id,
-				(int) round( $amount * 100 )
+				Bt_Ipay_Formatter::to_cents( $amount )
 			)
 		);
 	}

@@ -40,7 +40,7 @@ class Bt_Ipay_Order_Lock {
 		//phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 		$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $this->name, self::TIMEOUT ) );
 		if ( '1' !== (string) $result ) {
-			throw new \RuntimeException( esc_html__( 'The order is still being updated, please try again in a moment.', 'bt-ipay-payments' ) );
+			throw new Bt_Ipay_Order_Lock_Exception( esc_html__( 'The order is still being updated, please try again in a moment.', 'bt-ipay-payments' ) );
 		}
 	}
 

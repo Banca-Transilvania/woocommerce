@@ -23,11 +23,27 @@ class Bt_Ipay_Capture_Result implements Bt_Ipay_Action_Result {
 	protected float $pay_amount          = 0.0;
 	protected float $previously_captured = 0.0;
 
+	private ?string $loy_id = null;
+	private float $previous_loy_amount = 0.0;
+
 	protected ?string $error_message = null;
 
 	protected bool $has_internal_error = false;
 
 	protected bool $payment_was_cancelled = false;
+
+	public function set_loy_details( string $loy_id, float $deposited ): void {
+		$this->loy_id              = $loy_id;
+		$this->previous_loy_amount = $deposited;
+	}
+
+	public function get_deposited_loy_amount(): float {
+		return $this->previous_loy_amount + $this->loy_amount;
+	}
+
+	public function get_loy_id(): ?string {
+		return $this->loy_id;
+	}
 
 	public function set_loy_amount( float $loy_amount ) {
 		$this->loy_amount = $loy_amount;
@@ -103,7 +119,7 @@ class Bt_Ipay_Capture_Result implements Bt_Ipay_Action_Result {
 	 * @return float
 	 */
 	public function get_total_captured(): float {
-		return $this->get_total() + $this->previously_captured;
+		return $this->get_total() + $this->previously_captured + $this->previous_loy_amount;
 	}
 
 	public function payment_was_cancelled() {

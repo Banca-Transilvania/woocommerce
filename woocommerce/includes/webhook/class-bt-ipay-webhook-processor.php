@@ -87,11 +87,16 @@ class Bt_Ipay_Webhook_Processor {
 			}
 		}
 
-		if ( $payment_status === Bt_Ipay_Payment_Storage::STATUS_DEPOSITED && ! $this->has_failed() ) {
-			$this->capture( $payment_data, $order_service, $is_loy );
-		}
-
-		if ( $is_loy ) {
+		$deposit = IPayStatuses::STATUS_DEPOSITED === $payment_status;
+		$failed  = ( $deposit || IPayStatuses::STATUS_APPROVED === $payment_status ) && $this->has_failed();
+		if ( $failed ) {
+			$payment_status = IPayStatuses::STATUS_DECLINED;
+			$this->payment_storage->record_if_unsettled( $payment_data['ipay_id'], $is_loy, $payment_status );
+		} elseif ( $deposit ) {
+			if ( ! $this->capture( $payment_data['ipay_id'], $payment_id, $is_loy ) ) {
+				return;
+			}
+		} elseif ( $is_loy ) {
 			if ( ! $this->is_stale_approval( $payment_status, $payment_data['loy_status'] ?? null ) ) {
 				$this->update_loy_data( $order_service, $payment_data, $payment_status );
 			}
@@ -99,63 +104,32 @@ class Bt_Ipay_Webhook_Processor {
 			$this->update_payment_status( $payment_engine_id, $payment_status );
 		}
 
-		$this->update_order_status(
-			$order_service,
-			$this->get_combined_status( $payment_data['ipay_id'] )
-		);
+		// The admin may have captured the other leg during the payment details request.
+		$current = $this->payment_storage->find_first_by_order_id( $order_service->get_id() );
+		if ( ( $current['ipay_id'] ?? null ) !== $payment_data['ipay_id'] ) {
+			return;
+		}
+
+		if ( ( $deposit || $failed ) && $payment_status !== $current[ $is_loy ? 'loy_status' : 'status' ] ) {
+			return;
+		}
+
+		$adjust_total = ! $failed && ( $deposit || IPayStatuses::STATUS_REVERSED === $payment_status );
+		$status       = Bt_Ipay_Payment_Storage::combined_status( $current );
+		if ( $adjust_total && IPayStatuses::STATUS_DEPOSITED === $status ) {
+			$captured_cents = Bt_Ipay_Payment_Storage::captured_cents( $current );
+			if ( null !== $captured_cents ) {
+				$order_service->reconcile_capture( $captured_cents );
+			}
+		}
+		$this->update_order_status( $order_service, $status );
 	}
 
-	/**
-	 * A late APPROVED callback must not downgrade a payment that was already captured or refunded.
-	 */
 	private function is_stale_approval( string $payment_status, ?string $stored_status ): bool {
-		return $payment_status === Bt_Ipay_Payment_Storage::STATUS_APPROVED &&
-			in_array(
-				$stored_status,
-				array(
-					Bt_Ipay_Payment_Storage::STATUS_DEPOSITED,
-					Bt_Ipay_Payment_Storage::STATUS_PARTIALLY_REFUNDED,
-					Bt_Ipay_Payment_Storage::STATUS_REFUNDED,
-				),
-				true
-			);
-	}
-
-	/**
-	 * Resolve the effective order status from the card and loyalty legs of a
-	 * split (card + loyalty) payment. For a single-leg payment this returns
-	 * that leg's own status. The row is re-read from storage so it reflects
-	 * the status just persisted for whichever leg this callback was for.
-	 *
-	 * @param string $ipay_id
-	 *
-	 * @return string
-	 */
-	private function get_combined_status( string $ipay_id ): string {
-		$payment_data = $this->payment_storage->find_by_payment_engine_id( $ipay_id );
-
-		$main_status = ( isset( $payment_data['status'] ) && strlen( (string) $payment_data['status'] ) )
-			? $payment_data['status'] : null;
-		$loy_status  = ( isset( $payment_data['loy_status'] ) && strlen( (string) $payment_data['loy_status'] ) )
-			? $payment_data['loy_status'] : null;
-
-		return IPayStatuses::getCombinedStatus( $main_status, $loy_status ) ?? '';
+		return $payment_status === Bt_Ipay_Payment_Storage::STATUS_APPROVED && Bt_Ipay_Payment_Storage::is_settled( $stored_status );
 	}
 
 	private function update_loy_data( Bt_Ipay_Order $order_service, array $payment_data, string $payment_status ) {
-		if (
-			in_array(
-				$payment_status,
-				array(
-					Bt_Ipay_Payment_Storage::STATUS_DEPOSITED,
-					Bt_Ipay_Payment_Storage::STATUS_APPROVED,
-				)
-			) &&
-			$this->has_failed()
-		) {
-			$payment_status = Bt_Ipay_Payment_Storage::STATUS_DECLINED;
-		}
-
 		$order_service->update_message(
 			/* translators: %s: payment status */
 			sprintf( esc_html__( 'Received loy status: `%s` via callback', 'bt-ipay-payments' ), esc_attr( $payment_status ) )
@@ -166,14 +140,8 @@ class Bt_Ipay_Webhook_Processor {
 			$payment_details = $client->payment_details( new Bt_Ipay_Sdk_Common_Payload( $payment_data['ipay_id'] ) );
 			$loy_amount      = $payment_details->get_loy_amount();
 
-			if ( $payment_details->is_successful() && $loy_amount > 0 ) {
-				$this->payment_storage->update_loy_status_and_amount(
-					$payment_data['ipay_id'],
-					$payment_status,
-					$loy_amount
-				);
-				return;
-			}
+			$this->payment_storage->record_if_unsettled( $payment_data['ipay_id'], true, $payment_status, $payment_details->is_successful() ? $loy_amount : null );
+			return;
 		}
 
 		$this->payment_storage->update_loy_status( $payment_data['ipay_id'], $payment_status );
@@ -191,7 +159,7 @@ class Bt_Ipay_Webhook_Processor {
 
 	private function update_order_status( Bt_Ipay_Order $order_service, string $payment_status ) {
 
-		$new_order_status = $this->get_new_order_status( $payment_status );
+		$new_order_status = $this->get_new_order_status( $payment_status, $order_service );
 		/* translators: %s: payment status */
 		$message = sprintf( esc_html__( 'Received payment status: `%s` via callback', 'bt-ipay-payments' ), esc_attr( $payment_status ) );
 		if ( $new_order_status !== null ) {
@@ -201,9 +169,8 @@ class Bt_Ipay_Webhook_Processor {
 		$order_service->update_message( $message );
 	}
 
-	private function get_new_order_status( string $payment_status ): ?string {
+	private function get_new_order_status( string $payment_status, Bt_Ipay_Order $order ): ?string {
 		$mapping = array(
-			Bt_Ipay_Payment_Storage::STATUS_DEPOSITED => 'processing',
 			Bt_Ipay_Payment_Storage::STATUS_REVERSED  => 'cancelled',
 			Bt_Ipay_Payment_Storage::STATUS_APPROVED  => 'on-hold',
 			Bt_Ipay_Payment_Storage::STATUS_REFUNDED  => 'refunded',
@@ -223,58 +190,30 @@ class Bt_Ipay_Webhook_Processor {
 			return 'failed';
 		}
 
+		if ( Bt_Ipay_Payment_Storage::STATUS_DEPOSITED === $payment_status ) {
+			return $order->paid_status();
+		}
 		return $mapping[ $payment_status ] ?? null;
 	}
 
-	private function capture( array $payment_data, Bt_Ipay_Order $order_service, bool $is_loy ) {
-		$client          = new Bt_Ipay_Sdk_Client( new Bt_Ipay_Config() );
-		$payment_details = $client->payment_details( new Bt_Ipay_Sdk_Common_Payload( $payment_data['ipay_id'] ) );
+	private function capture( string $ipay_id, string $payment_id, bool $is_loy ): bool {
+		$client  = new Bt_Ipay_Sdk_Client( new Bt_Ipay_Config() );
+		$details = $client->payment_details( new Bt_Ipay_Sdk_Common_Payload( $payment_id ) );
+		$amount  = $details->get_total_available();
+		if ( ! $details->is_successful() || IPayStatuses::STATUS_DEPOSITED !== $details->get_status() || $amount <= 0 ) {
+			return false;
+		}
 
 		if ( $is_loy ) {
-			$loy_captured = $payment_details->get_loy_amount();
-			if ( $loy_captured > 0 ) {
-				$this->payment_storage->update_loy_status_and_amount(
-					$payment_data['ipay_id'],
-					Bt_Ipay_Payment_Storage::STATUS_DEPOSITED,
-					$loy_captured
-				);
-			}
-			return;
+			$this->payment_storage->update_loy_status_and_amount( $ipay_id, IPayStatuses::STATUS_DEPOSITED, $amount );
+		} else {
+			$this->payment_storage->update_status_and_amount( $ipay_id, IPayStatuses::STATUS_DEPOSITED, $amount );
 		}
-
-		$total_captured = $payment_details->get_total_available();
-		if ( $total_captured > 0 ) {
-			$this->payment_storage->update_status_and_amount(
-				$payment_data['ipay_id'],
-				Bt_Ipay_Payment_Storage::STATUS_DEPOSITED,
-				$total_captured
-			);
-
-			if (
-				isset( $payment_data['loy_status'], $payment_data['loy_amount'] ) &&
-				$payment_data['loy_status'] === Bt_Ipay_Payment_Storage::STATUS_DEPOSITED
-			) {//add the loy captured amount
-				$total_captured += floatval( $payment_data['loy_amount'] );
-			}
-			$this->deduct_not_captured( $total_captured, $order_service );
-		}
+		return true;
 	}
 
-	/**
-	 * To correctly display the total amount in woocommerce
-	 * we need to refund any differences between the total woocommerce order and the total captured amount
-	 *
-	 * @param float $total_captured
-	 *
-	 * @return void
-	 */
 	public function deduct_not_captured( float $total_captured, Bt_Ipay_Order $order_service ) {
-		$missing_captured = ( $order_service->get_total() / 100 ) - $total_captured;
-		if ( $missing_captured < 0.01 ) {
-			return;
-		}
-
-		$order_service->deduct_not_captured( $missing_captured );
+		$order_service->reconcile_capture( Bt_Ipay_Formatter::to_cents( $total_captured ) );
 	}
 
 	/**
@@ -311,40 +250,27 @@ class Bt_Ipay_Webhook_Processor {
 		return abs( $available_amount ) < 0.001;
 	}
 
-	/**
-	 * Update payment status
-	 *
-	 * @param Bt_Ipay_Sdk_Detail_Response $response
-	 *
-	 * @return void
-	 */
-	private function update_payment_status( string $payment_engine_id, string $payment_status ) {
-		if (
-			in_array(
-				$payment_status,
-				array(
-					Bt_Ipay_Payment_Storage::STATUS_DEPOSITED,
-					Bt_Ipay_Payment_Storage::STATUS_APPROVED,
-				)
-			) &&
-			$this->has_failed()
-		) {
-			$payment_status = Bt_Ipay_Payment_Storage::STATUS_DECLINED;
-		}
-
+	private function update_payment_status( string $payment_engine_id, string $payment_status ): void {
 		if ( $payment_status === Bt_Ipay_Payment_Storage::STATUS_APPROVED ) {
 			$client          = new Bt_Ipay_Sdk_Client( new Bt_Ipay_Config() );
 			$payment_details = $client->payment_details( new Bt_Ipay_Sdk_Common_Payload( $payment_engine_id ) );
 			$amount          = $payment_details->get_amount();
 
-			if ( $payment_details->is_successful() && $amount > 0 ) {
-				$this->payment_storage->update_status_and_amount(
-					$payment_engine_id,
+			if ( $payment_details->is_successful() && $payment_details->get_loy_id() ) {
+				$saved = $this->payment_storage->update_data(
 					$payment_status,
-					$amount
+					$amount,
+					$payment_details->get_loy_id(),
+					$payment_details->get_loy_amount(),
+					$payment_engine_id
 				);
+				if ( false === $saved ) {
+					throw new Bt_Ipay_Storage_Exception( 'Could not save the split authorization.' );
+				}
 				return;
 			}
+			$this->payment_storage->record_if_unsettled( $payment_engine_id, false, $payment_status, $payment_details->is_successful() ? $amount : null );
+			return;
 		}
 
 		$this->payment_storage->update_status(
